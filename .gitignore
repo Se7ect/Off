@@ -2,3 +2,4 @@
 *.syso
 off-test.txt
 .qwen/
+*.zip
