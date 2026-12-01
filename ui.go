@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -8,6 +9,13 @@ import (
 	. "github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
 )
+
+var actions = []struct{ title, cmd string }{
+	{"Выключить", defaultCmd},
+	{"Перезагрузить", "shutdown /r /f /t 0"},
+	{"Гибернация", "shutdown /h /f"},
+	{"Своя команда", ""},
+}
 
 type App struct {
 	mw             *walk.MainWindow
@@ -17,15 +25,16 @@ type App struct {
 	hourEdit      *walk.NumberEdit
 	minEdit       *walk.NumberEdit
 	secEdit       *walk.NumberEdit
+	actionBox     *walk.ComboBox
 	cmdEdit       *walk.LineEdit
-	customCheck   *walk.CheckBox
 	minimizeCheck *walk.CheckBox
 	startBtn      *walk.PushButton
 
-	ringWidget *walk.CustomWidget
-	pauseBtn   *walk.PushButton
-	cancelBtn  *walk.PushButton
-	ring       *ringView
+	ringWidget  *walk.CustomWidget
+	pauseBtn    *walk.PushButton
+	cancelBtn   *walk.PushButton
+	actionLabel *walk.Label
+	ring        *ringView
 
 	cmd       string
 	total     time.Duration
@@ -67,11 +76,18 @@ func newApp(opts options) (*App, error) {
 		return nil, err
 	}
 	a.mw = mw
+	a.actionBox.CurrentIndexChanged().Attach(a.onActionChanged)
 
-	// Поле команды доступно только при включённой галочке «Своя команда»
-	custom := a.cmd != defaultCmd
-	a.customCheck.SetChecked(custom)
-	a.cmdEdit.SetEnabled(custom)
+	// Выбор действия: пресет или «Своя команда» (поле видно только для неё)
+	idx := len(actions) - 1
+	for i, act := range actions {
+		if act.cmd != "" && act.cmd == a.cmd {
+			idx = i
+			break
+		}
+	}
+	a.actionBox.SetCurrentIndex(idx)
+	a.cmdEdit.SetVisible(idx == len(actions)-1)
 
 	hwnd := mw.Handle()
 	style := win.GetWindowLong(hwnd, win.GWL_STYLE)
@@ -97,15 +113,31 @@ func newApp(opts options) (*App, error) {
 }
 
 func (a *App) setupComposite() Composite {
+	titles := make([]string, len(actions))
+	for i, act := range actions {
+		titles[i] = act.title
+	}
 	timeField := func(label string, edit **walk.NumberEdit, max float64) Composite {
 		return Composite{
 			Layout: VBox{MarginsZero: true, Spacing: 2},
 			Children: []Widget{
-				Label{Text: label},
+				Label{Text: label, TextColor: walk.RGB(120, 120, 120)},
 				NumberEdit{
 					AssignTo: edit, MinValue: 0, MaxValue: max,
 					Decimals: 0, SpinButtonsVisible: true, Value: 0,
+					Font: Font{Family: "Segoe UI", PointSize: 14},
 				},
+			},
+		}
+	}
+	preset := func(text string, h, m, s float64) PushButton {
+		return PushButton{
+			Text:    text,
+			MaxSize: Size{Width: 50},
+			OnClicked: func() {
+				a.hourEdit.SetValue(h)
+				a.minEdit.SetValue(m)
+				a.secEdit.SetValue(s)
 			},
 		}
 	}
@@ -113,7 +145,7 @@ func (a *App) setupComposite() Composite {
 		AssignTo: &a.setupPanel,
 		Layout:   VBox{Margins: Margins{Left: 14, Top: 14, Right: 14, Bottom: 14}, Spacing: 8},
 		Children: []Widget{
-			Label{Text: "Время до выключения", Font: Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
+			Label{Text: "Время", Font: Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
 			Composite{
 				Layout: HBox{MarginsZero: true, Spacing: 8},
 				Children: []Widget{
@@ -122,8 +154,19 @@ func (a *App) setupComposite() Composite {
 					timeField("Секунды", &a.secEdit, 59),
 				},
 			},
-			CheckBox{AssignTo: &a.customCheck, Text: "Своя команда", Alignment: AlignHNearVCenter, OnCheckedChanged: a.onCustomCheckedChanged},
-			LineEdit{AssignTo: &a.cmdEdit, Text: a.cmd, CueBanner: defaultCmd},
+			Composite{
+				Layout: HBox{MarginsZero: true, Spacing: 4},
+				Children: []Widget{
+					preset("5 мин", 0, 5, 0),
+					preset("15 мин", 0, 15, 0),
+					preset("30 мин", 0, 30, 0),
+					preset("1 ч", 1, 0, 0),
+					preset("2 ч", 2, 0, 0),
+				},
+			},
+			Label{Text: "Действие", Font: Font{Family: "Segoe UI", PointSize: 9, Bold: true}},
+			ComboBox{AssignTo: &a.actionBox, Model: titles, CurrentIndex: 0},
+			LineEdit{AssignTo: &a.cmdEdit, Text: a.cmd, CueBanner: defaultCmd, Visible: false},
 			CheckBox{AssignTo: &a.minimizeCheck, Text: "Свернуть при старте", Alignment: AlignHNearVCenter},
 			VSpacer{StretchFactor: 1},
 			PushButton{AssignTo: &a.startBtn, Text: "Старт", OnClicked: a.onStart},
@@ -145,6 +188,7 @@ func (a *App) countdownComposite() Composite {
 				MinSize:             Size{200, 200},
 				StretchFactor:       1,
 			},
+			Label{AssignTo: &a.actionLabel, Alignment: AlignHCenterVNear, TextColor: walk.RGB(120, 120, 120)},
 			Composite{
 				Layout: HBox{MarginsZero: true, Spacing: 8},
 				Children: []Widget{
@@ -156,9 +200,10 @@ func (a *App) countdownComposite() Composite {
 	}
 }
 
-// Включает/отключает поле ввода команды по галочке «Своя команда»
-func (a *App) onCustomCheckedChanged() {
-	a.cmdEdit.SetEnabled(a.customCheck.Checked())
+// Поле команды видно только для пункта «Своя команда»
+func (a *App) onActionChanged() {
+	a.cmdEdit.SetVisible(a.actionBox.CurrentIndex() == len(actions)-1)
+	a.mw.RequestLayout()
 }
 
 func (a *App) onStart() {
@@ -167,13 +212,13 @@ func (a *App) onStart() {
 		walk.MsgBox(a.mw, "Off", "Укажите время больше нуля.", walk.MsgBoxOK|walk.MsgBoxIconWarning)
 		return
 	}
-	if !a.customCheck.Checked() {
-		a.cmd = defaultCmd
-	} else {
-		a.cmd = a.cmdEdit.Text()
+	if i := a.actionBox.CurrentIndex(); i == len(actions)-1 {
+		a.cmd = strings.TrimSpace(a.cmdEdit.Text())
 		if a.cmd == "" {
 			a.cmd = defaultCmd
 		}
+	} else {
+		a.cmd = actions[i].cmd
 	}
 	a.switchToCountdown()
 	a.startTimer(total)
@@ -182,7 +227,20 @@ func (a *App) onStart() {
 	}
 }
 
+func (a *App) actionCaption() string {
+	switch a.cmd {
+	case actions[0].cmd:
+		return "Выключение"
+	case actions[1].cmd:
+		return "Перезагрузка"
+	case actions[2].cmd:
+		return "Гибернация"
+	}
+	return a.cmd
+}
+
 func (a *App) switchToCountdown() {
+	a.actionLabel.SetText(a.actionCaption())
 	a.setupPanel.SetVisible(false)
 	a.countdownPanel.SetVisible(true)
 	a.mw.RequestLayout()
