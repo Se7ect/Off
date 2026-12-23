@@ -3,10 +3,12 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
 	"syscall"
+	"unsafe"
 
 	"github.com/lxn/win"
 )
@@ -25,6 +27,7 @@ func parseFlags(args []string) (options, bool, error) {
 	var opts options
 	var help bool
 	fs := flag.NewFlagSet("off", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // ошибку печатаем сами в main, без дубля от flag
 	fs.IntVar(&opts.hours, "h", 0, "часы")
 	fs.IntVar(&opts.minutes, "m", 0, "минуты")
 	fs.IntVar(&opts.seconds, "s", 0, "секунды")
@@ -41,8 +44,7 @@ func parseFlags(args []string) (options, bool, error) {
 	return opts, help, nil
 }
 
-func printUsage() {
-	fmt.Println(`Off — таймер выключения Windows.
+const usageText = `Off — таймер выключения Windows.
 
 Использование:
   off.exe [-h ЧАСЫ] [-m МИНУТЫ] [-s СЕКУНДЫ] [--cmd КОМАНДА] [--no-minimize]
@@ -52,7 +54,39 @@ func printUsage() {
   --no-minimize  не сворачивать окно при запуске с параметрами
   --help         эта справка
 
-Без параметров открывается окно ручной настройки.`)
+Без параметров открывается окно ручной настройки.
+`
+
+var (
+	kernel32                  = syscall.NewLazyDLL("kernel32.dll")
+	procGetConsoleWindow      = kernel32.NewProc("GetConsoleWindow")
+	procGetConsoleProcessList = kernel32.NewProc("GetConsoleProcessList")
+)
+
+// detachIfConsole освобождает терминал в GUI-режиме: exe консольной подсистемы,
+// и шелл ждёт его завершения, поэтому перезапускаем себя без консоли
+// (DETACHED_PROCESS) и выходим. Если консоль создана для нас (двойной клик),
+// скрываем её окно; чужой терминал скрывать нельзя.
+func detachIfConsole() bool {
+	hwnd, _, _ := procGetConsoleWindow.Call()
+	if hwnd == 0 {
+		return false // консоли нет — это уже detached-копия, работаем сами
+	}
+	var pids [4]uint32
+	n, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&pids[0])), uintptr(len(pids)))
+	if n == 1 {
+		win.ShowWindow(win.HWND(hwnd), win.SW_HIDE)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	c := exec.Command(exe, os.Args[1:]...)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x00000008} // DETACHED_PROCESS
+	if c.Start() != nil {
+		return false
+	}
+	return true
 }
 
 func runCmd(custom string) {
@@ -71,20 +105,23 @@ func runCmd(custom string) {
 }
 
 func main() {
-	runtime.LockOSThread()
-	win.CoInitializeEx(nil, win.COINIT_APARTMENTTHREADED)
-	gdiplusInit()
-	defer gdiplusShutdown()
-
 	opts, help, err := parseFlags(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	if help {
-		printUsage()
+		fmt.Print(usageText)
 		return
 	}
+	if detachIfConsole() {
+		return
+	}
+
+	runtime.LockOSThread()
+	win.CoInitializeEx(nil, win.COINIT_APARTMENTTHREADED)
+	gdiplusInit()
+	defer gdiplusShutdown()
 
 	app, err := newApp(opts)
 	if err != nil {
