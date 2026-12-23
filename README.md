@@ -38,13 +38,15 @@ off.exe -h 1 --cmd "echo done" :: через час выполнить свою 
 
 ## Сборка
 
-Требуется Go 1.21+; сборка из WSL/Linux:
+Требуется Go 1.21+ и GNU Make; сборка из WSL/Linux:
 
 ```sh
-sh build.sh    # → off.exe (windows/amd64)
+make            # → off.exe (windows/amd64)
+make release    # → off-vX.Y.Z-windows-amd64.zip (версия из git-тега; нужен python3)
+make clean      # удалить exe, syso и zip текущей версии
 ```
 
-Скрипт генерирует `rsrc_windows_amd64.syso` через [rsrc](https://github.com/akavel/rsrc) (манифест + иконка `app.ico`, ресурс id=2) и собирает статический exe с `-ldflags="-s -w"` (консольная подсистема).
+Цель `rsrc_windows_amd64.syso` генерируется через [rsrc](https://github.com/akavel/rsrc) (манифест + иконка `app.ico`, ресурс id=2) только при изменении `app.manifest`/`app.ico`; exe собирается статически с `-ldflags="-s -w"` (консольная подсистема).
 
 Подсистема консольная, чтобы терминал дождался `--help` и справка пришла до приглашения, а не поверх строки ввода. В GUI-режиме программа перезапускает себя без консоли (`DETACHED_PROCESS`) и сразу освобождает терминал; при запуске двойным кликом созданное для неё консольное окно скрывается (возможна кратковременная вспышка окна).
 
